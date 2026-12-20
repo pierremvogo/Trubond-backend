@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
@@ -274,6 +275,205 @@ export class TestsService {
     return this.serialize(test, userId);
   }
 
+  /**
+   * Annule uniquement un brouillon appartenant à son initiateur,
+   * sans paiement, versement ou remboursement déjà enregistré.
+   *
+   * Le verrou doit rester identique à celui de reserveDeposit :
+   * la vérification du statut intervient APRÈS acquisition du verrou.
+   */
+  async cancelDraft(userId: string, testId: string) {
+    return this.prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`
+          SELECT pg_advisory_xact_lock(
+            hashtext(${testId}::text)
+          )
+        `;
+
+        const test = await tx.test.findFirst({
+          where: { id: testId, initiatorId: userId },
+          select: { id: true, status: true, archivedAt: true },
+        });
+
+        if (!test) {
+          throw new NotFoundException('Test introuvable');
+        }
+
+        if (test.status === TestStatus.CANCELLED && test.archivedAt === null) {
+          // Une répétition de l'appel ne crée pas un second événement.
+          return { id: test.id, status: TestStatus.CANCELLED };
+        }
+
+        if (test.status !== TestStatus.DRAFT || test.archivedAt !== null) {
+          throw new ConflictException({
+            code: 'TEST_NOT_CANCELLABLE',
+            message: 'Seul un test nouvellement créé et non financé peut être annulé.',
+          });
+        }
+
+        // Même un ancien paiement échoué interdit cette annulation simple.
+        // Les cas ayant un historique financier suivent leur propre traitement.
+        const [payment, payout, refund] = await Promise.all([
+          tx.payment.findFirst({ where: { testId }, select: { id: true } }),
+          tx.payout.findFirst({ where: { testId }, select: { id: true } }),
+          tx.refund.findFirst({ where: { testId }, select: { id: true } }),
+        ]);
+
+        if (payment || payout || refund) {
+          throw new ConflictException({
+            code: 'TEST_HAS_FINANCIAL_HISTORY',
+            message: 'Ce test possède déjà une opération financière et ne peut pas être annulé.',
+          });
+        }
+
+        const updated = await tx.test.updateMany({
+          where: {
+            id: test.id,
+            initiatorId: userId,
+            status: TestStatus.DRAFT,
+            archivedAt: null,
+          },
+          data: {
+            status: TestStatus.CANCELLED,
+            completedAt: new Date(),
+            version: { increment: 1 },
+          },
+        });
+
+        if (updated.count !== 1) {
+          throw new ConflictException({
+            code: 'TEST_NOT_CANCELLABLE',
+            message: 'Le statut du test a changé. Actualisez votre liste.',
+          });
+        }
+
+        await tx.testEvent.create({
+          data: {
+            testId: test.id,
+            fromStatus: TestStatus.DRAFT,
+            toStatus: TestStatus.CANCELLED,
+            actorType: TestActorType.USER,
+            actorId: userId,
+            source: 'tests.cancel',
+            reason: 'Brouillon non financé annulé par l’initiateur',
+          },
+        });
+
+        return { id: test.id, status: TestStatus.CANCELLED };
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
+  }
+
+  /**
+   * Retire un test clôturé de la liste de son initiateur.
+   * Aucun DELETE ni changement de statut financier.
+   */
+  async archiveFinished(userId: string, testId: string) {
+    return this.prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`
+          SELECT pg_advisory_xact_lock(
+            hashtext(${testId}::text)
+          )
+        `;
+
+        const test = await tx.test.findFirst({
+          where: { id: testId, initiatorId: userId },
+          select: { id: true, status: true, archivedAt: true },
+        });
+
+        if (!test) {
+          throw new NotFoundException('Test introuvable');
+        }
+
+        // SUCCESS, FAILURE et EXPIRED ne sont pas des états clôturés :
+        // une récompense ou un remboursement peut encore être attendu.
+        const terminalStatuses: TestStatus[] = [
+          TestStatus.COMPLETED,
+          TestStatus.REFUNDED,
+          TestStatus.CANCELLED,
+        ];
+
+        if (!terminalStatuses.includes(test.status)) {
+          throw new ConflictException({
+            code: 'TEST_NOT_ARCHIVABLE',
+            message: 'Seul un test définitivement terminé peut être retiré de la liste.',
+          });
+        }
+
+        if (test.archivedAt !== null) {
+          return {
+            id: test.id,
+            status: test.status,
+            archived: true,
+            archivedAt: test.archivedAt.toISOString(),
+          };
+        }
+
+        // Protection supplémentaire pour les dossiers historiques
+        // dont un statut terminal serait incohérent avec une opération active.
+        const [payment, payout, refund] = await Promise.all([
+          tx.payment.findFirst({
+            where: {
+              testId,
+              status: { in: ['CREATED', 'PENDING', 'REQUIRES_REVIEW'] },
+            },
+            select: { id: true },
+          }),
+          tx.payout.findFirst({
+            where: {
+              testId,
+              status: { in: ['CREATED', 'PENDING', 'REQUIRES_REVIEW'] },
+            },
+            select: { id: true },
+          }),
+          tx.refund.findFirst({
+            where: {
+              testId,
+              status: { in: ['CREATED', 'PENDING', 'REQUIRES_REVIEW'] },
+            },
+            select: { id: true },
+          }),
+        ]);
+
+        if (payment || payout || refund) {
+          throw new ConflictException({
+            code: 'TEST_HAS_ACTIVE_FINANCIAL_OPERATION',
+            message: 'Une opération financière doit encore être vérifiée.',
+          });
+        }
+
+        const now = new Date();
+        const updated = await tx.test.updateMany({
+          where: {
+            id: test.id,
+            initiatorId: userId,
+            status: test.status,
+            archivedAt: null,
+          },
+          data: { archivedAt: now, version: { increment: 1 } },
+        });
+
+        if (updated.count !== 1) {
+          throw new ConflictException({
+            code: 'TEST_NOT_ARCHIVABLE',
+            message: 'Le statut du test a changé. Actualisez votre liste.',
+          });
+        }
+
+        return {
+          id: test.id,
+          status: test.status,
+          archived: true,
+          archivedAt: now.toISOString(),
+        };
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
+  }
+
   async listMine(userId: string) {
     const tests = await this.prisma.test.findMany({
       where: { initiatorId: userId, archivedAt: null },
@@ -294,7 +494,19 @@ export class TestsService {
 
   async listReceived(userId: string) {
     const tests = await this.prisma.test.findMany({
-      where: { recipientUserId: userId, archivedAt: null },
+      // archivedAt masque uniquement le test dans la liste de son initiateur.
+      // Le destinataire conserve son historique, même après cet archivage.
+      where: {
+        recipientUserId: userId,
+        OR: [
+          { archivedAt: null },
+          {
+            status: {
+              in: [TestStatus.COMPLETED, TestStatus.REFUNDED, TestStatus.CANCELLED],
+            },
+          },
+        ],
+      },
       select: this.selectFields,
       orderBy: { createdAt: 'desc' },
       take: 50,

@@ -3,6 +3,8 @@ import {
   Controller,
   Get,
   Header,
+  HttpCode,
+  HttpStatus,
   Param,
   ParseUUIDPipe,
   Post,
@@ -63,6 +65,33 @@ export class TestsController {
   })
   paymentPolicy(@CurrentAuth() auth: AuthContext) {
     return this.testsService.getPaymentPolicy(auth.userId);
+  }
+
+  @Post(':id/cancel')
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({
+    summary: 'Annuler un brouillon non financé',
+    description:
+      'Annule uniquement un test DRAFT appartenant à l’initiateur, ' +
+      'sans opération financière enregistrée. Ne déclenche aucun remboursement.',
+  })
+  cancel(@CurrentAuth() auth: AuthContext, @Param('id', new ParseUUIDPipe()) id: string) {
+    return this.testsService.cancelDraft(auth.userId, id);
+  }
+
+  @Post(':id/archive')
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({
+    summary: 'Retirer un test terminé de mes tests',
+    description:
+      'Archive uniquement un test définitivement clôturé appartenant ' +
+      'à l’initiateur. Les données financières et l’historique du destinataire ' +
+      'sont conservés.',
+  })
+  archive(@CurrentAuth() auth: AuthContext, @Param('id', new ParseUUIDPipe()) id: string) {
+    return this.testsService.archiveFinished(auth.userId, id);
   }
 
   @Get(':id')
