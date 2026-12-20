@@ -145,14 +145,23 @@ export class PawapayPayoutsService {
       id: string;
       currency: string;
       rewardAmount: bigint;
+      serviceFeeAmount: bigint;
       totalAmount: bigint;
     },
   ): Promise<void> {
-    if (test.currency !== 'XAF' || test.rewardAmount <= 0n) {
+    if (
+      test.currency !== 'XAF' ||
+      test.rewardAmount <= 0n ||
+      test.serviceFeeAmount < 0n ||
+      test.totalAmount !== test.rewardAmount + test.serviceFeeAmount
+    ) {
       throw new ConflictException('Montant ou devise incompatible.');
     }
 
     // Vérification du financement initial.
+    // tests.totalAmount = récompense + commission SERVICE.
+    // payment.amount = tests.totalAmount + frais de collecte pawaPay.
+    // Le séquestre doit toujours contenir la récompense entière.
 
     const payments = await tx.payment.findMany({
       where: {
@@ -170,7 +179,9 @@ export class PawapayPayoutsService {
       payments.length !== 1 ||
       !payment ||
       !payment.providerReference ||
-      payment.amount !== test.totalAmount ||
+      payment.providerFeeAmount < 0n ||
+      payment.serviceFeeAmount !== test.serviceFeeAmount ||
+      payment.amount !== test.totalAmount + payment.providerFeeAmount ||
       payment.amount < test.rewardAmount
     ) {
       throw new ConflictException('Financement initial non confirmé.');
@@ -262,6 +273,83 @@ export class PawapayPayoutsService {
     this.validateOperator(operator);
 
     const tokenHash = this.tokenService.hash(accessToken);
+
+    // ==================================================
+    // PRECONTROLE EN LECTURE SEULE, HORS TRANSACTION SQL
+    // ==================================================
+
+    const preflight = await this.prisma.rewardClaim.findUnique({
+      where: { accessTokenHash: tokenHash },
+      include: { test: { include: { attempt: true } } },
+    });
+
+    if (!preflight) {
+      throw new NotFoundException('Réclamation introuvable.');
+    }
+
+    const preflightNow = new Date();
+
+    if (
+      !preflight.accessExpiresAt ||
+      preflight.accessExpiresAt <= preflightNow ||
+      preflight.expiresAt <= preflightNow
+    ) {
+      throw new GoneException('Accès à la réclamation expiré.');
+    }
+
+    // Un retour idempotent doit rester possible même si pawaPay
+    // est indisponible : le paiement existe déjà, on ne le recrée pas.
+    const alreadyAuthorized =
+      preflight.status === RewardClaimStatus.AUTHORIZED ||
+      preflight.status === RewardClaimStatus.PAYOUT_PENDING ||
+      preflight.status === RewardClaimStatus.PAID;
+
+    let checked: {
+      claimId: string;
+      testId: string;
+      rewardAmount: bigint;
+      currency: string;
+      destinationHmac: string;
+    } | null = null;
+
+    if (!alreadyAuthorized) {
+      if (
+        preflight.status !== RewardClaimStatus.DESTINATION_VERIFIED ||
+        preflight.test.status !== TestStatus.SUCCESS ||
+        preflight.test.attempt?.isCorrect !== true ||
+        !preflight.identityVerifiedAt ||
+        !preflight.destinationVerifiedAt ||
+        !preflight.destinationEnc ||
+        !preflight.destinationHmac ||
+        preflight.authorizedAt !== null
+      ) {
+        throw new ConflictException('Réclamation non éligible au versement.');
+      }
+
+      if (preflight.destinationVerifiedAt < preflight.identityVerifiedAt) {
+        throw new ConflictException('Ordre des vérifications incohérent.');
+      }
+
+      this.validateDestination(preflight.destinationEnc, preflight.destinationHmac);
+
+      if (preflight.test.currency !== 'XAF' || preflight.test.rewardAmount <= 0n) {
+        throw new ConflictException('Montant ou devise incompatible.');
+      }
+
+      // Vérification de l'opérateur et du montant NET de la récompense.
+      // Ne dépend pas de l'automatisation de l'envoi et ne délivre aucun permis.
+      // En cas de refus, la réclamation reste DESTINATION_VERIFIED et aucun
+      // payout n'est créé. Le bénéficiaire peut choisir un opérateur compatible.
+      await this.api.assertPayoutEligibility(operator, preflight.test.rewardAmount.toString());
+
+      checked = {
+        claimId: preflight.id,
+        testId: preflight.testId,
+        rewardAmount: preflight.test.rewardAmount,
+        currency: preflight.test.currency,
+        destinationHmac: preflight.destinationHmac,
+      };
+    }
 
     return this.prisma.$transaction(
       async (tx) => {
@@ -370,6 +458,23 @@ export class PawapayPayoutsService {
         }
 
         const test = claim.test;
+
+        // Ne jamais créer un payout à partir d'une vérification dépassée.
+        // Les données sensibles et le montant sont relus sous le verrou
+        // transactionnel. L'opérateur est le même que lors du précontrôle.
+        if (
+          !checked ||
+          checked.claimId !== claim.id ||
+          checked.testId !== claim.testId ||
+          checked.rewardAmount !== test.rewardAmount ||
+          checked.currency !== test.currency ||
+          checked.destinationHmac !== claim.destinationHmac
+        ) {
+          throw new ConflictException({
+            code: 'PAYOUT_ELIGIBILITY_CHANGED',
+            message: 'La réclamation a changé. Actualisez-la avant de choisir un opérateur.',
+          });
+        }
 
         // Destination issue exclusivement de la base.
 
@@ -910,7 +1015,7 @@ export class PawapayPayoutsService {
   async getStatus(accessToken: string) {
     this.validateToken(accessToken);
 
-    return this.prisma.$transaction(
+    const result = await this.prisma.$transaction(
       async (tx) => {
         const claim = await tx.rewardClaim.findUnique({
           where: {
@@ -985,5 +1090,50 @@ export class PawapayPayoutsService {
         timeout: 10000,
       },
     );
+
+    // Le statut d'un versement existant reste indépendant de la
+    // disponibilité de pawaPay. Aucun appel réseau dans la transaction.
+    if (
+      result.status !== RewardClaimStatus.DESTINATION_VERIFIED ||
+      result.testStatus !== TestStatus.SUCCESS ||
+      result.payout !== null ||
+      result.currency !== 'XAF'
+    ) {
+      return {
+        ...result,
+        payoutEligibilityAvailable: false,
+        eligiblePayoutOperators: null,
+      };
+    }
+
+    try {
+      const limits = await this.api.getCameroonLimits();
+      const amount = BigInt(result.rewardAmount);
+      const operators: PawapayPayoutProvider[] = ['MTN_MOMO_CMR', 'ORANGE_CMR'];
+
+      const eligiblePayoutOperators = operators.filter((operator) => {
+        const limit = limits[operator].PAYOUT;
+        return (
+          limit !== null &&
+          amount > 0n &&
+          amount >= BigInt(limit.minAmount) &&
+          amount <= BigInt(limit.maxAmount)
+        );
+      });
+
+      return {
+        ...result,
+        payoutEligibilityAvailable: true,
+        eligiblePayoutOperators,
+      };
+    } catch {
+      // Ne pas assimiler une panne de configuration à un versement échoué.
+      // Le statut local reste consultable ; aucun opérateur n'est inventé.
+      return {
+        ...result,
+        payoutEligibilityAvailable: false,
+        eligiblePayoutOperators: null,
+      };
+    }
   }
 }
