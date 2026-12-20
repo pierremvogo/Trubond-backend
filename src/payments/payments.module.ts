@@ -22,8 +22,6 @@ import { InvitationTokenService } from '../invitations/invitation-token.service'
 
 import { StripeService } from './stripe.service';
 
-import { StripePaymentController } from './stripe-payment.controller';
-
 import { StripeWebhookController } from './stripe-webhook.controller';
 
 import { StripeWebhookService } from './strpe-webhook.service';
@@ -94,7 +92,8 @@ import { PawapayCallbackController } from './pawapay/pawapay-callback.controller
 
   controllers: [
     // Stripe
-    StripePaymentController,
+    // Stripe : aucune nouvelle initiation de paiement (pawaPay uniquement).
+    // Le webhook reste actif pour les opérations Stripe historiques.
     StripeWebhookController,
 
     // pawaPay
