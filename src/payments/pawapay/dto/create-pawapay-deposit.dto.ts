@@ -1,5 +1,6 @@
-import { ApiProperty } from '@nestjs/swagger';
-import { IsIn, IsString, Matches } from 'class-validator';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+
+import { IsIn, IsString, Matches, ValidateIf } from 'class-validator';
 
 export class CreatePawapayDepositDto {
   @ApiProperty({
@@ -19,4 +20,18 @@ export class CreatePawapayDepositDto {
     message: 'Le numéro doit être au format 2376XXXXXXXX',
   })
   phoneNumber!: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    example: '102000',
+    description:
+      'Total XAF entier issu du devis et confirmé par le client, frais compris. ' +
+      'Si fourni, toute différence avec le total recalculé interdit la réservation.',
+  })
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsString()
+  @Matches(/^[1-9][0-9]{0,18}$/, {
+    message: 'Le total confirmé doit être un entier XAF strictement positif',
+  })
+  expectedTotalAmount?: string;
 }
