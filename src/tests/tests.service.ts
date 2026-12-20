@@ -1,16 +1,16 @@
 import {
   BadRequestException,
-  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 
-import { FeeOperationType, Prisma, TestActorType, TestStatus, UserStatus } from '@prisma/client';
+import { Prisma, TestActorType, TestStatus, UserStatus } from '@prisma/client';
 
 import { randomBytes } from 'node:crypto';
 
 import { PrismaService } from '../prisma/prisma.service';
+import { PaymentPolicyService } from '../payments/payment-policy.service';
 import { TestPhoneSecurity } from './test-phone-security.service';
 import { CreateTestDto } from './dto/create-test.dto';
 
@@ -19,6 +19,7 @@ export class TestsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly phoneSecurity: TestPhoneSecurity,
+    private readonly paymentPolicy: PaymentPolicyService,
   ) {}
 
   private readonly selectFields = {
@@ -125,6 +126,40 @@ export class TestsService {
     return reasons;
   }
 
+  /**
+   * Politique de financement destinée au formulaire de création.
+   * Le pays provient du compte authentifié, jamais des données du client.
+   */
+  async getPaymentPolicy(userId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { status: true, countryCode: true },
+    });
+
+    if (!user || user.status !== UserStatus.ACTIVE) {
+      throw new ForbiddenException('Compte non autorisé');
+    }
+
+    return this.paymentPolicy.getPolicy(user.countryCode, 'XAF');
+  }
+
+  private parseRewardAmount(value: unknown): bigint {
+    // Ne jamais convertir un nombre flottant ou un entier JS imprécis en BigInt.
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) {
+      return BigInt(value);
+    }
+
+    if (typeof value === 'string' && /^[0-9]{1,19}$/.test(value)) {
+      const reward = BigInt(value);
+      if (reward > 0n) return reward;
+    }
+
+    throw new BadRequestException({
+      code: 'INVALID_REWARD_AMOUNT',
+      message: 'La récompense doit être un entier XAF strictement positif.',
+    });
+  }
+
   async create(userId: string, dto: CreateTestDto) {
     const initiator = await this.prisma.user.findUnique({
       where: { id: userId },
@@ -141,23 +176,11 @@ export class TestsService {
       throw new ForbiddenException('Compte non autorisé');
     }
 
-    const country = await this.prisma.country.findUnique({
-      where: { code: initiator.countryCode },
-    });
-
-    if (!country || !country.enabled) {
-      throw new BadRequestException('La création de tests est indisponible dans ce pays');
+    if (initiator.countryCode !== 'CM') {
+      throw new BadRequestException('Le financement Mobile Money est limité au Cameroun en XAF.');
     }
 
-    if (country.defaultCurrency !== 'XAF') {
-      throw new BadRequestException('Ce formulaire accepte uniquement les récompenses XAF');
-    }
-
-    const reward = BigInt(dto.rewardXaf);
-
-    if (reward < country.minRewardAmount) {
-      throw new BadRequestException(`La récompense minimale est de ${country.minRewardAmount} XAF`);
-    }
+    const reward = this.parseRewardAmount(dto.rewardXaf);
 
     const recipientPhone = this.phoneSecurity.normalize(dto.recipientPhone);
 
@@ -192,34 +215,18 @@ export class TestsService {
       );
     }
 
-    const now = new Date();
+    // Validation des limites pawaPay avant toute création en base.
+    // Le service central vérifie le pays, le minimum de récompense,
+    // les tarifs actifs et la présence d'au moins un opérateur de financement
+    // et d'au moins un opérateur de versement compatible.
+    // Le réseau est consulté AVANT la transaction d'écriture du test.
+    const quote = await this.paymentPolicy.quoteNewTest(initiator.countryCode, reward, 'XAF');
 
-    const feeSchedule = await this.prisma.feeSchedule.findFirst({
-      where: {
-        countryCode: initiator.countryCode,
-        currency: 'XAF',
-        operationType: FeeOperationType.SERVICE,
-        provider: null,
-        active: true,
-        effectiveFrom: { lte: now },
-        OR: [{ effectiveTo: null }, { effectiveTo: { gt: now } }],
-      },
-      orderBy: [{ effectiveFrom: 'desc' }, { version: 'desc' }],
-    });
-
-    if (!feeSchedule) {
-      throw new ConflictException('Aucun tarif de service actif pour ce pays');
-    }
-
-    const percentageFee = (reward * BigInt(feeSchedule.rateBps) + 9999n) / 10000n;
-
-    const serviceFee = feeSchedule.fixedAmount + percentageFee;
-
-    if (serviceFee < 0n) {
-      throw new ConflictException('Configuration des frais invalide');
-    }
-
-    const total = reward + serviceFee;
+    // IMPORTANT : la colonne tests.total_amount contient le sous-total
+    // récompense + commission SERVICE. Les frais COLLECTION du prestataire
+    // sont ajoutés seulement lors du financement, et non stockés ici.
+    const serviceFee = quote.serviceFeeAmount;
+    const total = quote.subtotalAmount;
 
     // Code public aléatoire, distinct de l'UUID interne.
     const publicCode = `TB-${randomBytes(12).toString('hex').toUpperCase()}`;
@@ -237,7 +244,7 @@ export class TestsService {
             rewardAmount: reward,
             serviceFeeAmount: serviceFee,
             totalAmount: total,
-            feeScheduleId: feeSchedule.id,
+            feeScheduleId: quote.serviceFeeScheduleId,
 
             expectedPhones: {
               create: [...expectedPhoneHmacs].map((phoneHmac) => ({ phoneHmac })),

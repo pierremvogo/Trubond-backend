@@ -1,4 +1,13 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Post, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Header,
+  Param,
+  ParseUUIDPipe,
+  Post,
+  UseGuards,
+} from '@nestjs/common';
 
 import { ApiBearerAuth, ApiBody, ApiOperation, ApiTags } from '@nestjs/swagger';
 
@@ -41,6 +50,19 @@ export class TestsController {
   })
   listReceived(@CurrentAuth() auth: AuthContext) {
     return this.testsService.listReceived(auth.userId);
+  }
+
+  @Get('payment-policy')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({
+    summary: 'Consulter la politique de financement Mobile Money',
+    description:
+      'Retourne les frais actifs et les plafonds de récompense par opérateur ' +
+      'pour le pays du compte connecté. Les limites sont revérifiées lors ' +
+      'de la création et du financement du test.',
+  })
+  paymentPolicy(@CurrentAuth() auth: AuthContext) {
+    return this.testsService.getPaymentPolicy(auth.userId);
   }
 
   @Get(':id')

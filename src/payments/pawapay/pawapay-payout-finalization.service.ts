@@ -295,11 +295,22 @@ export class PawapayPayoutFinalizationService {
 
         const payment = payments[0];
 
+        // Le financement est vérifié avec les montants historiques enregistrés.
+        // tests.totalAmount = récompense + commission SERVICE.
+        // payment.amount = tests.totalAmount + frais de collecte pawaPay.
+        // Les frais de collecte ne sont jamais retranchés du payout.amountNet.
+        // Aucun tarif actif ni plafond actuel ne doit empêcher de comptabiliser
+        // un décaissement que pawaPay a déjà confirmé.
+
         if (
           payments.length !== 1 ||
           !payment ||
           !payment.providerReference ||
-          payment.amount !== payout.test.totalAmount ||
+          payout.test.serviceFeeAmount < 0n ||
+          payout.test.totalAmount !== payout.test.rewardAmount + payout.test.serviceFeeAmount ||
+          payment.serviceFeeAmount !== payout.test.serviceFeeAmount ||
+          payment.providerFeeAmount < 0n ||
+          payment.amount !== payout.test.totalAmount + payment.providerFeeAmount ||
           payment.amount < payout.amountNet
         ) {
           throw new ConflictException('Financement initial non confirmé.');

@@ -35,12 +35,13 @@ import { StripePaymentsService } from './stripe-payment.service';
 // ======================================================
 
 import { PaymentFeeService } from './payment-fee.service';
+import { PaymentPolicyModule } from './payment-policy.module';
 
 // ======================================================
 // PAWAPAY : API
 // ======================================================
 
-import { PawapayApiService } from './pawapay/pawapay-api.service';
+import { PawapayApiModule } from './pawapay/pawapay-api.module';
 
 // ======================================================
 // PAWAPAY : DEPOTS
@@ -85,7 +86,7 @@ import { PawapayCallbackController } from './pawapay/pawapay-callback.controller
   // MODULES IMPORTES
   // ====================================================
 
-  imports: [AuthModule, PrismaModule, ConfigModule],
+  imports: [AuthModule, PrismaModule, ConfigModule, PawapayApiModule, PaymentPolicyModule],
 
   // ====================================================
   // CONTROLEURS
@@ -128,12 +129,6 @@ import { PawapayCallbackController } from './pawapay/pawapay-callback.controller
     InvitationTokenService,
 
     // --------------------------------------------------
-    // pawaPay : API
-    // --------------------------------------------------
-
-    PawapayApiService,
-
-    // --------------------------------------------------
     // pawaPay : depots
     // --------------------------------------------------
 
@@ -165,7 +160,7 @@ import { PawapayCallbackController } from './pawapay/pawapay-callback.controller
     StripePaymentsService,
 
     // pawaPay : API
-    PawapayApiService,
+    PawapayApiModule,
 
     // pawaPay : depots
     PawapayDepositsService,
