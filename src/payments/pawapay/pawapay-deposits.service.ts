@@ -1,4 +1,9 @@
-import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import {
   PaymentMethodType,
   PaymentProvider,
@@ -10,7 +15,7 @@ import {
 import { randomUUID } from 'node:crypto';
 
 import { PrismaService } from '../../prisma/prisma.service';
-import { PaymentFeeService } from '../payment-fee.service';
+import { PaymentPolicyService } from '../payment-policy.service';
 import { CreatePawapayDepositDto } from './dto/create-pawapay-deposit.dto';
 import { decrypt, encrypt } from 'src/auth/auth.crypto';
 import { PawapayApiService } from './pawapay-api.service';
@@ -19,7 +24,7 @@ import { PawapayApiService } from './pawapay-api.service';
 export class PawapayDepositsService {
   constructor(
     private readonly prisma: PrismaService,
-    private readonly paymentFees: PaymentFeeService,
+    private readonly paymentPolicy: PaymentPolicyService,
     private readonly pawapayApi: PawapayApiService,
   ) {}
 
@@ -33,6 +38,7 @@ export class PawapayDepositsService {
         id: true,
         status: true,
         currency: true,
+        rewardAmount: true,
         totalAmount: true,
         serviceFeeAmount: true,
         initiator: {
@@ -53,25 +59,129 @@ export class PawapayDepositsService {
       throw new ConflictException('pawaPay est actuellement limité au Cameroun en XAF');
     }
 
-    const quote = await this.paymentFees.quoteCollection(
-      'CM',
-      'XAF',
-      PaymentProvider.PAWAPAY,
-      test.totalAmount,
-    );
+    if (test.status === TestStatus.PAYMENT_PENDING) {
+      // Un paiement réservé conserve ses montants d'origine.
+      // Ne pas recalculer les frais ni interroger les plafonds pour le modifier.
+      const payment = await this.prisma.payment.findFirst({
+        where: {
+          testId,
+          provider: PaymentProvider.PAWAPAY,
+          status: {
+            in: [PaymentStatus.CREATED, PaymentStatus.PENDING, PaymentStatus.REQUIRES_REVIEW],
+          },
+        },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        select: {
+          amount: true,
+          currency: true,
+          serviceFeeAmount: true,
+          providerFeeAmount: true,
+          feeScheduleId: true,
+          pawapayDepositRequest: { select: { correspondent: true } },
+        },
+      });
 
+      if (!payment || payment.currency !== test.currency || !payment.pawapayDepositRequest) {
+        throw new ConflictException('Un financement est déjà en cours pour ce test');
+      }
+
+      // Réutilise la validation comptable du service existant.
+      this.calculateFundingAmounts({ ...payment, test });
+
+      return {
+        testId: test.id,
+        currency: payment.currency,
+        rewardAmount: test.rewardAmount.toString(),
+        serviceFeeAmount: test.serviceFeeAmount.toString(),
+        subtotalAmount: test.totalAmount.toString(),
+        providerFeeAmount: payment.providerFeeAmount.toString(),
+        totalAmount: payment.amount.toString(),
+        feeScheduleId: payment.feeScheduleId,
+        canReserve: false,
+        eligibilityChecked: false,
+        reservedOperator: payment.pawapayDepositRequest.correspondent,
+        eligibleFundingOperators: [],
+        eligiblePayoutOperators: [],
+      };
+    }
+
+    const quote = await this.paymentPolicy.quoteExistingTest({
+      countryCode: test.initiator.countryCode,
+      currency: test.currency,
+      rewardAmount: test.rewardAmount,
+      serviceFeeAmount: test.serviceFeeAmount,
+      totalAmount: test.totalAmount,
+    });
+
+    // Un brouillon ancien mais non finançable reste consultable.
+    // Les listes vides permettent à Flutter de désactiver le paiement.
     return {
       testId: test.id,
-      currency: quote.currency,
-      rewardAmount: (test.totalAmount - test.serviceFeeAmount).toString(),
-      serviceFeeAmount: test.serviceFeeAmount.toString(),
-      providerFeeAmount: quote.providerFeeAmount.toString(),
-      totalAmount: quote.totalAmount.toString(),
-      feeScheduleId: quote.feeScheduleId,
+      ...this.paymentPolicy.serializeQuote(quote),
+      canReserve: quote.eligibleFundingOperators.length > 0,
+      eligibilityChecked: true,
+      reservedOperator: null,
     };
   }
 
-  async reserveDeposit(userId: string, testId: string, dto: CreatePawapayDepositDto) {
+  async reserveDeposit(
+    userId: string,
+    testId: string,
+    dto: CreatePawapayDepositDto & { expectedTotalAmount?: string },
+  ) {
+    // Contrôler les entrées avant tout accès au fournisseur.
+    if (dto.correspondent !== 'MTN_MOMO_CMR' && dto.correspondent !== 'ORANGE_CMR') {
+      throw new BadRequestException({
+        code: 'INVALID_MOBILE_MONEY_OPERATOR',
+        message: 'Opérateur Mobile Money non pris en charge.',
+      });
+    }
+
+    if (typeof dto.phoneNumber !== 'string' || !/^2376\d{8}$/.test(dto.phoneNumber)) {
+      throw new BadRequestException({
+        code: 'INVALID_MOBILE_MONEY_PHONE',
+        message: 'Le numéro doit être au format 2376XXXXXXXX.',
+      });
+    }
+
+    if (
+      dto.expectedTotalAmount !== undefined &&
+      (typeof dto.expectedTotalAmount !== 'string' ||
+        !/^[1-9][0-9]{0,18}$/.test(dto.expectedTotalAmount))
+    ) {
+      throw new BadRequestException({
+        code: 'INVALID_EXPECTED_TOTAL',
+        message: 'Le total confirmé doit être un montant XAF entier positif.',
+      });
+    }
+
+    // Précontrôle d'accès : ne pas interroger pawaPay pour un test inaccessible
+    // ou dont le statut interdit déjà un nouveau paiement.
+    const initial = await this.prisma.test.findFirst({
+      where: { id: testId, initiatorId: userId },
+      select: {
+        status: true,
+        currency: true,
+        initiator: { select: { countryCode: true } },
+      },
+    });
+
+    if (!initial) {
+      throw new NotFoundException('Test introuvable');
+    }
+
+    if (initial.status !== TestStatus.DRAFT) {
+      throw new ConflictException('Ce test ne peut pas démarrer un nouveau paiement');
+    }
+
+    if (initial.currency !== 'XAF' || initial.initiator.countryCode !== 'CM') {
+      throw new ConflictException('pawaPay est limité au Cameroun en XAF');
+    }
+
+    // Un seul GET /v2/active-conf, à l'extérieur de la transaction SQL.
+    // Aucune réservation si les limites ne peuvent pas être obtenues.
+    const limits = await this.paymentPolicy.getPawapayLimits();
+
     return this.prisma.$transaction(
       async (tx) => {
         await tx.$executeRaw`
@@ -89,6 +199,7 @@ export class PawapayDepositsService {
             id: true,
             status: true,
             currency: true,
+            rewardAmount: true,
             totalAmount: true,
             serviceFeeAmount: true,
             initiator: {
@@ -127,43 +238,44 @@ export class PawapayDepositsService {
           throw new ConflictException('Un paiement est déjà actif pour ce test');
         }
 
-        const now = new Date();
+        // Relire le tarif COLLECTION actif sous le verrou existant.
+        // Aucun appel réseau à l'intérieur de la transaction.
+        const schedule = await this.paymentPolicy.getCollectionSchedule('CM', 'XAF', tx);
 
-        const schedule = await tx.feeSchedule.findFirst({
-          where: {
-            countryCode: 'CM',
-            currency: 'XAF',
-            provider: PaymentProvider.PAWAPAY,
-            operationType: 'COLLECTION',
-            active: true,
-            effectiveFrom: { lte: now },
-            OR: [{ effectiveTo: null }, { effectiveTo: { gt: now } }],
+        const quote = this.paymentPolicy.calculateExistingTestQuote(
+          {
+            countryCode: test.initiator.countryCode,
+            currency: test.currency,
+            rewardAmount: test.rewardAmount,
+            serviceFeeAmount: test.serviceFeeAmount,
+            totalAmount: test.totalAmount,
           },
-          orderBy: [{ effectiveFrom: 'desc' }, { version: 'desc' }],
-        });
+          schedule,
+          limits,
+        );
 
-        if (!schedule) {
-          throw new ConflictException('Aucun tarif de collecte pawaPay actif');
+        // Le total inclut la récompense, la commission et les frais de collecte.
+        // Exige également un opérateur capable de verser la récompense entière.
+        this.paymentPolicy.assertFundingOperator(quote, dto.correspondent);
+
+        // Compatibilité avec les anciens clients : le champ est optionnel.
+        // Dès qu'il est fourni, le total réellement réservé doit être celui
+        // que l'utilisateur vient de confirmer dans le devis.
+        if (
+          dto.expectedTotalAmount !== undefined &&
+          BigInt(dto.expectedTotalAmount) !== quote.totalAmount
+        ) {
+          throw new ConflictException({
+            code: 'DEPOSIT_QUOTE_CHANGED',
+            message: 'Le total du paiement a changé. Veuillez confirmer un nouveau devis.',
+            expectedTotalAmount: dto.expectedTotalAmount,
+            totalAmount: quote.totalAmount.toString(),
+            currency: quote.currency,
+          });
         }
 
-        const rate = BigInt(schedule.rateBps);
-        const fixed = schedule.fixedAmount;
-
-        if (fixed < 0n || rate < 0n || rate >= 10000n) {
-          throw new ConflictException('Configuration des frais invalide');
-        }
-
-        const denominator = 10000n - rate;
-
-        const amount = ((test.totalAmount + fixed) * 10000n + denominator - 1n) / denominator;
-
-        const providerFeeAmount = amount - test.totalAmount;
-
-        const maxAmount = dto.correspondent === 'ORANGE_CMR' ? 500000n : 1000000n;
-
-        if (amount < 1n || amount > maxAmount) {
-          throw new ConflictException('Montant hors limites pour cet opérateur');
-        }
+        const amount = quote.totalAmount;
+        const providerFeeAmount = quote.providerFeeAmount;
 
         const depositId = randomUUID();
 

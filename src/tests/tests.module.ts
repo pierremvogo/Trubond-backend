@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 
 import { AuthModule } from '../auth/auth.module';
+import { PaymentPolicyModule } from '../payments/payment-policy.module';
 
 import { TestsController } from './tests.controller';
 import { TestsService } from './tests.service';
@@ -9,7 +10,7 @@ import { TestExpirationService } from './test-expiration.service';
 import { TestExpirationSchedulerService } from './test-expiration-scheduler.service';
 
 @Module({
-  imports: [AuthModule],
+  imports: [AuthModule, PaymentPolicyModule],
 
   controllers: [TestsController],
 

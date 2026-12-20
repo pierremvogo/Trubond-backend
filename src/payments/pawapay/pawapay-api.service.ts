@@ -1,4 +1,10 @@
-import { Injectable, InternalServerErrorException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  InternalServerErrorException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 
 import { ConfigService } from '@nestjs/config';
 
@@ -127,6 +133,20 @@ export interface PawapayPayoutStatusResponse {
 // ======================================================
 // ACTIVE CONFIGURATION
 // ======================================================
+
+export type PawapayOperationType = 'DEPOSIT' | 'PAYOUT' | 'REFUND';
+
+export interface PawapayOperationLimits {
+  minAmount: string;
+  maxAmount: string;
+}
+
+// null : opération non disponible ou limites non exploitables.
+// Les montants restent des chaînes pour être sérialisables en JSON.
+export type PawapayCameroonLimits = Record<
+  PawapayPayoutProvider,
+  Record<PawapayOperationType, PawapayOperationLimits | null>
+>;
 
 interface PawapayOperationConfiguration {
   minAmount: string;
@@ -457,23 +477,12 @@ export class PawapayApiService {
   }
 
   // ====================================================
-  // PAYOUTS : ACTIVE CONFIGURATION
+  // CONFIGURATION ACTIVE : CONSULTATION EN LECTURE SEULE
   // ====================================================
 
-  async assertPayoutAvailability(provider: PawapayPayoutProvider, amount: string): Promise<void> {
-    this.assertPayoutSendingEnabled();
-
-    this.validatePayoutProvider(provider);
-
-    this.validatePayoutAmount(amount);
-
-    const configuration = await this.get<PawapayActiveConfiguration>('/v2/active-conf');
-
-    const operation = configuration.countries
-      ?.find((country) => country.country === 'CMR')
-      ?.providers?.find((item) => item.provider === provider)
-      ?.currencies?.find((item) => item.currency === 'XAF')?.operationTypes?.PAYOUT;
-
+  private parseOperationLimits(
+    operation: PawapayOperationConfiguration | undefined,
+  ): PawapayOperationLimits | null {
     if (
       !operation ||
       operation.status !== 'OPERATIONAL' ||
@@ -483,18 +492,147 @@ export class PawapayApiService {
       !/^\d+$/.test(operation.minAmount) ||
       !/^\d+$/.test(operation.maxAmount)
     ) {
-      throw new InternalServerErrorException('Décaissement indisponible chez cet opérateur.');
+      return null;
+    }
+
+    const minimum = BigInt(operation.minAmount);
+    const maximum = BigInt(operation.maxAmount);
+
+    if (minimum <= 0n || maximum < minimum) {
+      return null;
+    }
+
+    return {
+      minAmount: minimum.toString(),
+      maxAmount: maximum.toString(),
+    };
+  }
+
+  /**
+   * Charge les limites actuellement communiquées par pawaPay
+   * pour MTN et Orange au Cameroun (XAF).
+   *
+   * Un seul GET, aucun POST, aucune modification en base.
+   * Ne dépend pas des variables d'activation de l'envoi.
+   * Aucun plafond de secours lorsque la configuration est indisponible.
+   */
+  async getCameroonLimits(): Promise<PawapayCameroonLimits> {
+    let configuration: PawapayActiveConfiguration;
+
+    try {
+      configuration = await this.get<PawapayActiveConfiguration>('/v2/active-conf');
+    } catch {
+      throw new ServiceUnavailableException({
+        code: 'PAWAPAY_CONFIGURATION_UNAVAILABLE',
+        message: 'Les limites Mobile Money sont temporairement indisponibles.',
+      });
+    }
+
+    if (!configuration || !Array.isArray(configuration.countries)) {
+      throw new ServiceUnavailableException({
+        code: 'PAWAPAY_CONFIGURATION_INVALID',
+        message: 'La configuration Mobile Money reçue est invalide.',
+      });
+    }
+
+    const country = configuration.countries.find((item) => item?.country === 'CMR');
+
+    const readProvider = (
+      provider: PawapayPayoutProvider,
+    ): Record<PawapayOperationType, PawapayOperationLimits | null> => {
+      const providers = Array.isArray(country?.providers) ? country.providers : [];
+      const item = providers.find((entry) => entry?.provider === provider);
+
+      const currencies = Array.isArray(item?.currencies) ? item.currencies : [];
+      const currency = currencies.find((entry) => entry?.currency === 'XAF');
+      const operations = currency?.operationTypes;
+
+      return {
+        DEPOSIT: this.parseOperationLimits(operations?.DEPOSIT),
+        PAYOUT: this.parseOperationLimits(operations?.PAYOUT),
+        REFUND: this.parseOperationLimits(operations?.REFUND),
+      };
+    };
+
+    return {
+      MTN_MOMO_CMR: readProvider('MTN_MOMO_CMR'),
+      ORANGE_CMR: readProvider('ORANGE_CMR'),
+    };
+  }
+
+  /**
+   * Vérifie le montant réel d'une opération en XAF.
+   * DEPOSIT : total à encaisser, frais compris.
+   * PAYOUT : montant net réellement versé.
+   * REFUND : montant réellement remboursé.
+   *
+   * Ce contrôle ne délivre aucun permis financier.
+   */
+  async assertOperationAvailability(
+    provider: PawapayPayoutProvider,
+    operation: PawapayOperationType,
+    amount: string,
+  ): Promise<void> {
+    this.validatePayoutProvider(provider);
+
+    if (operation !== 'DEPOSIT' && operation !== 'PAYOUT' && operation !== 'REFUND') {
+      throw new BadRequestException({
+        code: 'PAWAPAY_INVALID_OPERATION',
+        message: 'Opération Mobile Money non reconnue.',
+      });
+    }
+
+    if (typeof amount !== 'string' || !/^\d+$/.test(amount) || BigInt(amount) <= 0n) {
+      throw new BadRequestException({
+        code: 'PAWAPAY_INVALID_AMOUNT',
+        message: 'Le montant Mobile Money doit être un entier XAF strictement positif.',
+      });
+    }
+
+    const limits = (await this.getCameroonLimits())[provider][operation];
+
+    if (!limits) {
+      throw new ServiceUnavailableException({
+        code: 'PAWAPAY_OPERATION_UNAVAILABLE',
+        message: 'Cette opération Mobile Money est actuellement indisponible.',
+        provider,
+        operation,
+        currency: 'XAF',
+      });
     }
 
     const value = BigInt(amount);
 
-    const minimum = BigInt(operation.minAmount);
-
-    const maximum = BigInt(operation.maxAmount);
-
-    if (minimum <= 0n || maximum < minimum || value < minimum || value > maximum) {
-      throw new InternalServerErrorException('Montant hors des limites autorisées par pawaPay.');
+    if (value < BigInt(limits.minAmount) || value > BigInt(limits.maxAmount)) {
+      throw new ConflictException({
+        code: 'PAWAPAY_AMOUNT_OUT_OF_RANGE',
+        message: `Le montant doit être compris entre ${limits.minAmount} et ${limits.maxAmount} FCFA pour cet opérateur.`,
+        provider,
+        operation,
+        currency: 'XAF',
+        amount: value.toString(),
+        minAmount: limits.minAmount,
+        maxAmount: limits.maxAmount,
+      });
     }
+  }
+
+  // ====================================================
+  // PAYOUTS : ELIGIBILITE ET AUTORISATION D'ENVOI
+  // ====================================================
+
+  async assertPayoutEligibility(provider: PawapayPayoutProvider, amount: string): Promise<void> {
+    await this.assertOperationAvailability(provider, 'PAYOUT', amount);
+  }
+
+  // Méthode existante conservée pour le parcours d'envoi.
+  // Elle exige toujours les protections d'envoi du Sandbox.
+  async assertPayoutAvailability(provider: PawapayPayoutProvider, amount: string): Promise<void> {
+    this.assertPayoutSendingEnabled();
+    this.validatePayoutProvider(provider);
+    this.validatePayoutAmount(amount);
+
+    await this.assertPayoutEligibility(provider, amount);
   }
 
   // ====================================================
