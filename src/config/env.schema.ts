@@ -74,6 +74,14 @@ export const envSchema = z
     PAWAPAY_PAYOUT_AUTOMATION_START_AT: z.string().optional(),
 
     PAWAPAY_PAYOUT_STALE_MINUTES: z.coerce.number().int().min(5).max(10080).default(30),
+
+    // ==================================================
+    // PORTAIL D'ADMINISTRATION TRUEBOND
+    // ==================================================
+
+    ADMIN_PORTAL_ENABLED: z.enum(['YES', 'NO']).default('NO'),
+
+    ADMIN_PORTAL_CREDENTIALS: z.string().optional(),
   })
 
   .superRefine((env, ctx) => {
@@ -166,6 +174,68 @@ export const envSchema = z
           code: 'custom',
           path: ['PAWAPAY_PAYOUT_AUTOMATION_START_AT'],
           message: 'Une date UTC valide est obligatoire pour automatiser les versements',
+        });
+      }
+    }
+
+    // ==================================================
+    // VALIDATION PORTAIL ADMINISTRATEUR
+    // ==================================================
+
+    if (env.ADMIN_PORTAL_ENABLED === 'YES') {
+      // Le portail pilote fonctionne uniquement
+      // dans l'environnement pawaPay Sandbox.
+
+      if (env.PAWAPAY_ENV?.trim().toUpperCase() !== 'SANDBOX') {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['PAWAPAY_ENV'],
+          message: 'Le portail administrateur pilote nécessite pawaPay Sandbox',
+        });
+      }
+
+      // Vérification de la configuration des
+      // empreintes administrateurs.
+
+      if (!env.ADMIN_PORTAL_CREDENTIALS?.trim()) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['ADMIN_PORTAL_CREDENTIALS'],
+          message:
+            'Les identifiants administrateurs sont obligatoires lorsque le portail est activé',
+        });
+
+        return;
+      }
+
+      try {
+        const credentials: unknown = JSON.parse(env.ADMIN_PORTAL_CREDENTIALS);
+
+        if (credentials === null || typeof credentials !== 'object' || Array.isArray(credentials)) {
+          throw new Error('Configuration administrateur invalide');
+        }
+
+        const entries = Object.entries(credentials);
+
+        if (entries.length === 0) {
+          throw new Error('Aucun administrateur configuré');
+        }
+
+        const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+        const sha256Pattern = /^[a-f0-9]{64}$/;
+
+        for (const [adminId, hash] of entries) {
+          if (!uuidPattern.test(adminId) || typeof hash !== 'string' || !sha256Pattern.test(hash)) {
+            throw new Error('Identifiant ou empreinte invalide');
+          }
+        }
+      } catch {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['ADMIN_PORTAL_CREDENTIALS'],
+          message:
+            'La configuration administrative doit contenir des UUID associés à des empreintes SHA-256 valides',
         });
       }
     }

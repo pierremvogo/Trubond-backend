@@ -18,6 +18,9 @@ import { PaymentsModule } from './payments/payments.module';
 import { OutboxModule } from './outbox/outbox.module';
 import { InvitationsModule } from './invitations/invitations.module';
 
+// Portail web d'administration TRUEBOND.
+import { AdminPortalModule } from './admin-portal/admin-portal.module';
+
 @Module({
   imports: [
     ConfigModule.forRoot({
@@ -83,6 +86,9 @@ import { InvitationsModule } from './invitations/invitations.module';
     PaymentsModule,
     OutboxModule,
     InvitationsModule,
+
+    // Administration de la plateforme.
+    AdminPortalModule,
   ],
 
   providers: [
